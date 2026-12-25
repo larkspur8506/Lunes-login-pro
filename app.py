@@ -81,7 +81,35 @@ _EXPAND_JS = """
 
 _EXISTS_JS = """
 (function(){
-    return document.querySelector('input[name="cf-turnstile-response"]') !== null;
+    return (document.querySelector('input[name="cf-turnstile-response"]') !== null
+        || document.querySelector('.g-recaptcha') !== null
+        || document.querySelector('iframe[src*="challenges.cloudflare.com"]') !== null);
+})()
+"""
+
+_DIAG_JS = """
+(function(){
+    var out = {title: document.title, url: location.href, ts_len: -1};
+    var ts = document.querySelector('input[name="cf-turnstile-response"]');
+    if (ts) out.ts_len = (ts.value || '').length;
+    var rc = document.querySelector('.g-recaptcha');
+    if (rc) {
+        var b = rc.getBoundingClientRect();
+        out.widget = {x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height)};
+    }
+    out.win = {sx: window.screenX || 0, sy: window.screenY || 0,
+               ow: window.outerWidth || 0, oh: window.outerHeight || 0,
+               iw: window.innerWidth || 0, ih: window.innerHeight || 0};
+    out.iframes = [];
+    var fs = document.querySelectorAll('iframe');
+    for (var i = 0; i < fs.length; i++) {
+        var f = fs[i];
+        var r = f.getBoundingClientRect();
+        out.iframes.push({src: (f.src || '').slice(0, 100), title: (f.title || '').slice(0, 60),
+                          x: Math.round(r.x), y: Math.round(r.y),
+                          w: Math.round(r.width), h: Math.round(r.height)});
+    }
+    return out;
 })()
 """
 
@@ -195,14 +223,78 @@ def _click_turnstile(sb):
     ax  = coords["cx"] + wi["sx"]
     ay  = coords["cy"] + wi["sy"] + bar
 
-    print(f"🖱️ 尝试点击 Turnstile ({ax}, {ay})")
+    print(f"🖱️ 尝试点击 Turnstile 坐标 ({ax}, {ay}) [bar={bar}, s=({wi['sx']},{wi['sy']})]")
     _xdotool_click(ax, ay)
+
+
+def _click_turnstile_actions(sb) -> bool:
+    """用 WebDriver ActionChains 在 Turnstile iframe 上做真实鼠标点击（CDP 输入）。"""
+    try:
+        from selenium.webdriver.common.action_chains import ActionChains
+        els = sb.driver.find_elements("css selector", 'iframe[src*="challenges.cloudflare.com"]')
+        if not els:
+            print("⚠️ ActionChains：未找到 Turnstile iframe")
+            return False
+        target = els[0]
+        rect = target.rect  # {'x','y','width','height'} (视口坐标)
+        # 点击 iframe 左侧复选框位置（相对元素中心偏移）
+        dx = int(28 - rect["width"] / 2)
+        ActionChains(sb.driver).move_to_element_with_offset(target, dx, 0).click().perform()
+        print(f"🖱️ ActionChains 点击 iframe 复选框 (dx={dx}, rect={rect})")
+        return True
+    except Exception as e:
+        print(f"⚠️ ActionChains 点击异常: {e}")
+        return False
+
+
+def _click_turnstile_in_frame(sb) -> bool:
+    """切进 Turnstile iframe 内部点复选框/主体。"""
+    try:
+        sb.driver.switch_to.default_content()
+        els = sb.driver.find_elements("css selector", 'iframe[src*="challenges.cloudflare.com"]')
+        if not els:
+            print("⚠️ 帧内点击：未找到 Turnstile iframe")
+            return False
+        sb.driver.switch_to.frame(els[0])
+        clicked = False
+        for sel in ["input[type='checkbox']", "label", "div[role='checkbox']", "body"]:
+            cand = sb.driver.find_elements("css selector", sel)
+            if cand:
+                cand[0].click()
+                clicked = True
+                print(f"🖱️ 帧内点击 {sel}")
+                break
+        sb.driver.switch_to.default_content()
+        return clicked
+    except Exception as e:
+        print(f"⚠️ 帧内点击异常: {e}")
+        try:
+            sb.driver.switch_to.default_content()
+        except Exception:
+            pass
+        return False
+
+
+def _log_turnstile_diag(sb, tag: str):
+    try:
+        d = sb.execute_script(_DIAG_JS)
+        print(f"🔬 [{tag}] {d}")
+    except Exception as e:
+        print(f"🔬 [{tag}] 诊断脚本失败: {e}")
+
+
+def _turnstile_solved(sb) -> bool:
+    try:
+        return bool(sb.execute_script(_SOLVED_JS))
+    except Exception:
+        return False
 
 
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     time.sleep(2)
-    if sb.execute_script(_SOLVED_JS):
+    _log_turnstile_diag(sb, "初始")
+    if _turnstile_solved(sb):
         print("✅ 已静默通过")
         return True
 
@@ -213,8 +305,15 @@ def handle_turnstile(sb) -> bool:
             pass
         time.sleep(0.5)
 
+    # 等几秒看是否自动通过（有时无需点击）
+    for _ in range(12):
+        if _turnstile_solved(sb):
+            print("✅ 静默通过（等待后）")
+            return True
+        time.sleep(0.5)
+
     for attempt in range(6):
-        if sb.execute_script(_SOLVED_JS):
+        if _turnstile_solved(sb):
             print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
             return True
         try:
@@ -222,16 +321,34 @@ def handle_turnstile(sb) -> bool:
         except Exception:
             pass
         time.sleep(0.3)
-        _click_turnstile(sb)
 
-        for _ in range(8):
+        mode = attempt % 4
+        if mode == 0:
+            print(f"🖱️ 第 {attempt + 1} 次：uc_gui_click_captcha")
+            try:
+                sb.uc_gui_click_captcha()
+            except Exception as e:
+                print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
+        elif mode == 1:
+            print(f"🖱️ 第 {attempt + 1} 次：ActionChains 点击 iframe")
+            _click_turnstile_actions(sb)
+        elif mode == 2:
+            print(f"🖱️ 第 {attempt + 1} 次：xdotool 点击 Turnstile")
+            _click_turnstile(sb)
+        else:
+            print(f"🖱️ 第 {attempt + 1} 次：帧内点击 iframe")
+            _click_turnstile_in_frame(sb)
+
+        for _ in range(16):
             time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
+            if _turnstile_solved(sb):
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
 
         print(f"  ⚠️ 第 {attempt + 1} 次未通过，重试...")
+        _log_turnstile_diag(sb, f"第{attempt + 1}次失败后")
 
+    _log_turnstile_diag(sb, "最终")
     print("  ❌ Turnstile 6 次均失败")
     return False
 
