@@ -383,6 +383,7 @@ def login(sb) -> bool:
             print(f"  当前 URL: {cur_url}")
             print(f"  当前标题: {page_title}")
             sb.save_screenshot("login_load_fail.png")
+            _dump_singbox_log("登录页失败")
             return False
 
     print("🍪 关闭可能的 Cookie 弹窗...")
@@ -458,6 +459,26 @@ def visit_server(sb) -> (bool, dict):
     print(f"✅ 成功访问服务器: {server_name} (ID: {server_id})")
     return True, {"server_id": server_id, "server_name": server_name}
 
+def _dump_singbox_log(tag: str = ""):
+    try:
+        with open("sing-box.log", "r", errors="ignore") as f:
+            lines = f.read().splitlines()[-12:]
+        print(f"🧾 sing-box.log[{tag}]: " + " | ".join(lines[-12:]))
+    except Exception as e:
+        print(f"🧾 读取 sing-box.log 失败: {e}")
+
+
+def _proxy_preflight(proxy_str: str):
+    for url in ("https://api.ipify.org", "https://api.ip.sb/ip", "https://betadash.lunes.host/login?next=/"):
+        try:
+            r = subprocess.run(["curl", "-sS", "-m", "20", "-x", proxy_str, "-o", "/dev/null",
+                                "-w", "%{http_code} %{remote_ip} err=%{errormsg}", url],
+                               capture_output=True, text=True, timeout=30)
+            print(f"🔎 代理自检 {url} -> rc={r.returncode} {r.stdout.strip()} | {r.stderr.strip()[:200]}")
+        except Exception as e:
+            print(f"🔎 代理自检 {url} -> 异常 {e}")
+
+
 def main():
     print("#" * 25)
     print("   Lunes 自动登录续期 (多账号版)")
@@ -497,6 +518,8 @@ def main():
         proxy_str = os.environ.get("PROXY_SERVER", "socks5://127.0.0.1:1080")
         print(f"🔗 挂载代理: {proxy_str}")
         sb_kwargs["proxy"] = proxy_str
+        _proxy_preflight(proxy_str)
+        _dump_singbox_log("开头")
     else:
         print("🌐 未使用代理，直连访问")
 
@@ -512,7 +535,7 @@ def main():
         with SB(**sb_kwargs) as sb:
             print("✅ 浏览器已启动")
             try:
-                sb.open("https://api.ip.sb/ip")
+                sb.open("https://api.ipify.org")
                 print(f"🌐 当前出口真实 IP: {sb.get_text('body')}")
             except Exception:
                 pass
