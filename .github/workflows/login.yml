@@ -34,6 +34,29 @@ jobs:
         run: |
           bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
+      - name: 🔧 校正 sing-box 版本（GitHub API 限流时脚本会回退 1.13.16，与 1.14 服务端 tuic 不兼容）
+        env:
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+        run: |
+          set -e
+          if [[ ! -f sing-box-config.json ]]; then echo "没有 sing-box-config.json，代理步骤未成功，跳过"; exit 0; fi
+          ver=$(./sing-box version 2>/dev/null | head -1 | awk '{print $3}' || true)
+          echo "当前 sing-box 版本: ${ver:-unknown}"
+          if [[ "${ver:-}" != 1.14.* ]]; then
+            tag=$(curl -sI https://github.com/SagerNet/sing-box/releases/latest | grep -i '^location:' | sed -E 's#.*/tag/v##' | tr -d '\r')
+            echo "重新下载最新版: ${tag}"
+            curl -fsSL --retry 5 --retry-delay 3 "https://github.com/SagerNet/sing-box/releases/download/v${tag}/sing-box-${tag}-linux-amd64.tar.gz" -o /tmp/sb.tgz
+            tar -xzf /tmp/sb.tgz -C /tmp
+            cp "/tmp/sing-box-${tag}-linux-amd64/sing-box" ./sing-box
+            chmod +x ./sing-box
+            ./sing-box version | head -1
+            pkill -f 'sing-box run' || true
+            sleep 1
+            nohup ./sing-box run -c sing-box-config.json > sing-box.log 2>&1 &
+            sleep 4
+            curl -sS -m 20 -x socks5://127.0.0.1:1080 -o /dev/null -w "recheck api.ipify.org -> %{http_code}\n" https://api.ipify.org
+          fi
+
       - name: 🚀 运行续期脚本
         env:
           ACCOUNT: ${{ secrets.ACCOUNT }}
@@ -42,6 +65,15 @@ jobs:
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
           python3 app.py
+
+      - name: 📸 保存失败截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lunes-login-screenshots
+          path: "*.png"
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: 🧹 清理旧的工作流运行记录
         env:
